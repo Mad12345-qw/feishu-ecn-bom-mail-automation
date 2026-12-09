@@ -134,7 +134,7 @@ APPROVAL_QUERY_RETRY_ATTEMPTS=3
 https://你的-render-service.onrender.com/sync/approvals?token=你的VerificationToken
 ```
 
-正式环境采用多层触发保障：飞书审批事件负责实时触发；服务启动时自动补扫；服务存活期间每 5 分钟自动扫描；健康检查发现长时间没有扫描时自动恢复；GitHub Actions 再提供一条独立的 5 分钟备用调用。Upstash 保存恢复进度和已发送状态，多条触发路径同时工作时，已成功发送的审批仍会被去重。
+正式环境采用多层触发保障：飞书审批事件负责实时触发；服务启动时自动补扫；服务存活期间每 5 分钟自动扫描；健康检查发现长时间没有扫描时自动恢复；GitHub Actions 在北京时间每天凌晨 00:00 提供独立的兜底补扫。Upstash 保存恢复进度和已发送状态，多条触发路径同时工作时，已成功发送的审批仍会被去重。
 
 ```text
 APPROVAL_AUTO_SYNC_ENABLED=true
