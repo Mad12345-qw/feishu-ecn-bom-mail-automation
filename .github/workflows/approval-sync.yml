@@ -2,8 +2,9 @@ name: Approval sync watchdog
 
 on:
   schedule:
-    # GitHub Actions cron uses UTC. 16:00 UTC is 00:00 in Asia/Shanghai.
-    - cron: "0 16 * * *"
+    # Wake the free Render service every five minutes. Starting at minute 2
+    # avoids GitHub Actions' busiest top-of-hour scheduling window.
+    - cron: "2-57/5 * * * *"
   workflow_dispatch:
 
 permissions:
