@@ -18,11 +18,11 @@ jobs:
   sync:
     if: vars.APPROVAL_SYNC_SCHEDULER_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 6
     steps:
       - name: Trigger compact approval sync
         env:
           APPROVAL_SYNC_URL: ${{ secrets.APPROVAL_SYNC_URL }}
         run: |
           test -n "$APPROVAL_SYNC_URL"
-          curl --fail --silent --show-error --max-time 30 --request POST "$APPROVAL_SYNC_URL"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 10 --retry-max-time 240 --max-time 45 --request POST "$APPROVAL_SYNC_URL"
