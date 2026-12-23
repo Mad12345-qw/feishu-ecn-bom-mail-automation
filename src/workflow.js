@@ -514,16 +514,33 @@ export async function syncConfiguredApprovalInstances() {
       const completionFrom = Number.isFinite(previousCompletedThrough)
         ? Math.max(0, previousCompletedThrough - Math.max(1, config.approval.recoveryOverlapMinutes) * 60 * 1000)
         : initialRecoveryFrom;
+      const sourceResults = [];
+      const statusCounts = {};
+      const errorSamples = [];
+      let processedCount = 0;
+      let totalCount = 0;
+      let queryPageCount = 0;
+      let failedCount = 0;
+      const retainResult = (item) => {
+        const status = item.status || item.result?.status || item.result?.result?.status || "unknown";
+        statusCounts[status] = (statusCounts[status] || 0) + 1;
+        if (item.status === "send_failed") {
+          failedCount += 1;
+          if (errorSamples.length < 5) errorSamples.push({ serialNumber: item.serialNumber, status, error: item.error });
+        }
+        if (item.result?.result?.status === "sent") processedCount += 1;
+        if (sourceResults.length < 100) sourceResults.push(item);
+      };
       const query = await queryApprovalInstances({
         approvalCode,
         startTimeFrom: queryStartFrom,
-        startTimeTo: now
-      });
-      const instances = query.instances;
-      const sourceResults = [];
-      for (const instance of instances) {
+        startTimeTo: now,
+        onPage: async (instances) => {
+          totalCount += instances.length;
+          await new Promise((resolve) => setImmediate(resolve));
+          for (const instance of instances) {
         if (!isApprovedStatus(instance.status)) {
-          sourceResults.push({
+          retainResult({
             instanceCode: instance.instanceCode,
             serialNumber: instance.serialNumber,
             status: "skipped_not_approved",
@@ -533,7 +550,7 @@ export async function syncConfiguredApprovalInstances() {
         }
         const completionWindow = getApprovalCompletionWindowState(instance, completionFrom);
         if (!completionWindow.ok) {
-          sourceResults.push({
+          retainResult({
             instanceCode: instance.instanceCode,
             serialNumber: instance.serialNumber,
             status: completionWindow.status,
@@ -544,7 +561,7 @@ export async function syncConfiguredApprovalInstances() {
         }
         try {
           const result = await sendConfiguredApprovalInstance({ instanceCode: instance.instanceCode });
-          sourceResults.push({
+          retainResult({
             instanceCode: instance.instanceCode,
             serialNumber: instance.serialNumber,
             result
@@ -557,7 +574,7 @@ export async function syncConfiguredApprovalInstances() {
             approvalStatus: instance.status,
             error: error.message
           };
-          sourceResults.push(failed);
+          retainResult(failed);
           await sendOperationalAlert(
             `approval_send_failed:${instance.serialNumber || instance.instanceCode}`,
             [
@@ -569,9 +586,11 @@ export async function syncConfiguredApprovalInstances() {
               `时间：${new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
             ].join("\n")
           );
+            }
+          }
         }
-      }
-      const failedCount = sourceResults.filter((item) => item.status === "send_failed").length;
+      });
+      queryPageCount = query.pageCount;
       let recoveryWriteFailed = false;
       if (!failedCount) {
         const stored = await writePersistentRecordState(recoveryKey, {
@@ -579,7 +598,7 @@ export async function syncConfiguredApprovalInstances() {
           completedThrough: new Date(now).toISOString(),
           scannedAt: new Date().toISOString(),
           queryStartFrom: new Date(queryStartFrom).toISOString(),
-          queryPageCount: query.pageCount,
+          queryPageCount,
           queryTotalCount: query.totalCount
         });
         recoveryWriteFailed = !stored;
@@ -602,11 +621,14 @@ export async function syncConfiguredApprovalInstances() {
           : undefined;
       sources.push({
         approvalCode: maskToken(approvalCode),
-        total: instances.length,
-        processed: sourceResults.filter((item) => item.result?.result?.status === "sent").length,
+        total: totalCount,
+        processed: processedCount,
+        statusCounts,
+        errorSamples,
+        resultSampleTruncated: totalCount > sourceResults.length,
         completionFrom: new Date(completionFrom).toISOString(),
         recoveryBootstrapped: !Number.isFinite(previousCompletedThrough),
-        queryPageCount: query.pageCount,
+        queryPageCount,
         queryTotalCount: query.totalCount,
         error: sourceError,
         results: sourceResults
@@ -632,10 +654,19 @@ export async function syncConfiguredApprovalInstances() {
     }
   }
 
+  const statusCounts = {};
+  for (const source of sources) {
+    for (const [status, count] of Object.entries(source.statusCounts || {})) {
+      statusCounts[status] = (statusCounts[status] || 0) + count;
+    }
+  }
+
   return {
     status: sources.some((source) => source.error) ? "partial" : "synced",
     sourceCount: sources.length,
-    processed: results.filter((item) => item.result?.result?.status === "sent").length,
+    total: sources.reduce((sum, source) => sum + (source.total || 0), 0),
+    processed: sources.reduce((sum, source) => sum + (source.processed || 0), 0),
+    statusCounts,
     sources,
     results
   };
@@ -1205,8 +1236,7 @@ async function fetchApprovalInstanceRecord(instanceCode) {
   };
 }
 
-async function queryApprovalInstances({ approvalCode, startTimeFrom, startTimeTo }) {
-  const allInstances = new Map();
+async function queryApprovalInstances({ approvalCode, startTimeFrom, startTimeTo, onPage }) {
   let pageCount = 0;
   let totalCount = 0;
   const maxRangeMs = 30 * 24 * 60 * 60 * 1000;
@@ -1219,25 +1249,21 @@ async function queryApprovalInstances({ approvalCode, startTimeFrom, startTimeTo
       approvalCode,
       startTimeFrom: rangeStart,
       startTimeTo: rangeEnd,
-      remainingPages: Math.max(0, Math.max(1, config.approval.queryMaxPages) - pageCount)
+      remainingPages: Math.max(0, Math.max(1, config.approval.queryMaxPages) - pageCount),
+      onPage
     });
     pageCount += rangeResult.pageCount;
     totalCount += rangeResult.totalCount;
-    for (const instance of rangeResult.instances) {
-      allInstances.set(instance.instanceCode, instance);
-    }
     rangeStart = rangeEnd + 1;
   }
 
   return {
-    instances: [...allInstances.values()],
     pageCount,
     totalCount
   };
 }
 
-async function queryApprovalInstancesForTimeRange({ approvalCode, startTimeFrom, startTimeTo, remainingPages }) {
-  const instances = [];
+async function queryApprovalInstancesForTimeRange({ approvalCode, startTimeFrom, startTimeTo, remainingPages, onPage }) {
   let pageToken = "";
   let pageCount = 0;
   let totalCount = 0;
@@ -1253,9 +1279,11 @@ async function queryApprovalInstancesForTimeRange({ approvalCode, startTimeFrom,
     const queryString = pageToken ? `?page_token=${encodeURIComponent(pageToken)}` : "";
     const data = await queryApprovalPageWithRetry(`/approval/v4/instances/query${queryString}`, body);
     const pageInstances = data.data?.instance_list || [];
-    instances.push(...pageInstances);
-    pageCount += 1;
+    const normalizedInstances = pageInstances.map(normalizeQueriedApprovalInstance).filter((item) => item.instanceCode);
     totalCount = Number(data.data?.count || totalCount || 0);
+    pageCount += 1;
+    console.log(JSON.stringify({ type: "approval_query_page", approvalCode: maskToken(approvalCode), pageCount, pageSize: normalizedInstances.length, totalCount }));
+    await onPage(normalizedInstances);
     const nextPageToken = data.data?.page_token
       || data.data?.pageToken
       || data.data?.next_page_token
@@ -1263,11 +1291,7 @@ async function queryApprovalInstancesForTimeRange({ approvalCode, startTimeFrom,
       || "";
     const hasMore = Boolean(data.data?.has_more || data.data?.hasMore || nextPageToken);
     if (!hasMore || !nextPageToken) {
-      return {
-        instances: instances.map(normalizeQueriedApprovalInstance).filter((item) => item.instanceCode),
-        pageCount,
-        totalCount
-      };
+      return { pageCount, totalCount };
     }
     pageToken = nextPageToken;
   }

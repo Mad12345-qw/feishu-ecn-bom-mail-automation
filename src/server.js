@@ -29,20 +29,22 @@ function sendJsonWithSizeGuard(res, statusCode, payload, fallbackPayload, maxByt
 
 function summarizeSyncResult(result) {
   const flatResults = Array.isArray(result?.results) ? result.results : [];
-  const statusCounts = {};
-  const errorSamples = [];
+  const statusCounts = { ...(result?.statusCounts || {}) };
+  const errorSamples = [...(result?.errorSamples || [])];
 
-  for (const item of flatResults) {
-    const status = item.status || item.result?.status || item.result?.result?.status || "unknown";
-    statusCounts[status] = (statusCounts[status] || 0) + 1;
-    const error = item.error || item.result?.error || item.result?.result?.error;
-    if (error && errorSamples.length < 5) {
-      errorSamples.push({
-        instanceCode: item.instanceCode ? String(item.instanceCode).slice(0, 8) + "..." : undefined,
-        serialNumber: item.serialNumber,
-        status,
-        error
-      });
+  if (!result?.statusCounts) {
+    for (const item of flatResults) {
+      const status = item.status || item.result?.status || item.result?.result?.status || "unknown";
+      statusCounts[status] = (statusCounts[status] || 0) + 1;
+      const error = item.error || item.result?.error || item.result?.result?.error;
+      if (error && errorSamples.length < 5) {
+        errorSamples.push({
+          instanceCode: item.instanceCode ? String(item.instanceCode).slice(0, 8) + "..." : undefined,
+          serialNumber: item.serialNumber,
+          status,
+          error
+        });
+      }
     }
   }
 
@@ -60,8 +62,14 @@ function summarizeSyncResult(result) {
         role: source.role,
         total: source.total,
         processed: source.processed,
+        statusCounts: source.statusCounts,
+        errorSamples: source.errorSamples,
+        resultSampleTruncated: source.resultSampleTruncated,
+        queryPageCount: source.queryPageCount,
+        queryTotalCount: source.queryTotalCount,
         error: source.error,
-        resultCount: Array.isArray(source.results) ? source.results.length : 0
+        resultCount: Array.isArray(source.results) ? source.results.length : 0,
+        resultSampleTruncated: source.resultSampleTruncated
       }))
       : []
   };
