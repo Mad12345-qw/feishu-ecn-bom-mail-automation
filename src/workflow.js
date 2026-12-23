@@ -531,11 +531,22 @@ export async function syncConfiguredApprovalInstances() {
         if (item.result?.result?.status === "sent") processedCount += 1;
         if (sourceResults.length < 100) sourceResults.push(item);
       };
-      const query = await queryApprovalInstances({
-        approvalCode,
-        startTimeFrom: queryStartFrom,
-        startTimeTo: now,
-        onPage: async (instances) => {
+      const historicalWindowMs = 30 * 24 * 60 * 60 * 1000;
+      const recoveryCursor = Number(recoveryState?.nextQueryStartFrom);
+      const historicalFrom = Number.isFinite(recoveryCursor) && recoveryCursor >= queryStartFrom && recoveryCursor <= now
+        ? recoveryCursor
+        : queryStartFrom;
+      const historicalTo = Math.min(now, historicalFrom + historicalWindowMs - 1);
+      const queryWindows = [
+        { startTimeFrom: Math.max(queryStartFrom, now - 24 * 60 * 60 * 1000), startTimeTo: now },
+        { startTimeFrom: historicalFrom, startTimeTo: historicalTo }
+      ];
+      let queryTotalCount = 0;
+      for (const queryWindow of queryWindows) {
+        const query = await queryApprovalInstances({
+          approvalCode,
+          ...queryWindow,
+          onPage: async (instances) => {
           totalCount += instances.length;
           await new Promise((resolve) => setImmediate(resolve));
           for (const instance of instances) {
@@ -588,9 +599,12 @@ export async function syncConfiguredApprovalInstances() {
           );
             }
           }
-        }
-      });
-      queryPageCount = query.pageCount;
+          }
+        });
+        queryPageCount += query.pageCount;
+        queryTotalCount += query.totalCount;
+      }
+      const nextQueryStartFrom = historicalTo >= now ? queryStartFrom : historicalTo + 1;
       let recoveryWriteFailed = false;
       if (!failedCount) {
         const stored = await writePersistentRecordState(recoveryKey, {
@@ -598,8 +612,9 @@ export async function syncConfiguredApprovalInstances() {
           completedThrough: new Date(now).toISOString(),
           scannedAt: new Date().toISOString(),
           queryStartFrom: new Date(queryStartFrom).toISOString(),
+          nextQueryStartFrom,
           queryPageCount,
-          queryTotalCount: query.totalCount
+          queryTotalCount
         });
         recoveryWriteFailed = !stored;
         if (recoveryWriteFailed) {
@@ -629,7 +644,7 @@ export async function syncConfiguredApprovalInstances() {
         completionFrom: new Date(completionFrom).toISOString(),
         recoveryBootstrapped: !Number.isFinite(previousCompletedThrough),
         queryPageCount,
-        queryTotalCount: query.totalCount,
+        queryTotalCount,
         error: sourceError,
         results: sourceResults
       });
