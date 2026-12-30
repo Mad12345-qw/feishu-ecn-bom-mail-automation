@@ -19,7 +19,9 @@ function getField(source, key) {
   const fieldNames = Array.isArray(configured) ? configured : [configured];
   for (const fieldName of [...fieldNames, key]) {
     const value = source[fieldName];
-    if (value !== undefined && value !== null && value !== "") return value;
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    return value;
   }
   return "";
 }
@@ -524,7 +526,7 @@ export async function syncConfiguredApprovalInstances() {
       const retainResult = (item) => {
         const status = item.status || item.result?.status || item.result?.result?.status || "unknown";
         statusCounts[status] = (statusCounts[status] || 0) + 1;
-        if (item.status === "send_failed") {
+        if (item.status === "send_failed" || item.status === "send_blocked") {
           failedCount += 1;
           if (errorSamples.length < 5) errorSamples.push({ serialNumber: item.serialNumber, status, error: item.error });
         }
@@ -572,11 +574,43 @@ export async function syncConfiguredApprovalInstances() {
         }
         try {
           const result = await sendConfiguredApprovalInstance({ instanceCode: instance.instanceCode });
-          retainResult({
-            instanceCode: instance.instanceCode,
-            serialNumber: instance.serialNumber,
-            result
-          });
+          const dispatchIssue = getApprovalDispatchIssue(result);
+          if (dispatchIssue) {
+            const stateStoreIssue = Boolean(result?.stateStoreError);
+            const blocked = {
+              instanceCode: instance.instanceCode,
+              serialNumber: instance.serialNumber,
+              status: "send_blocked",
+              approvalStatus: instance.status,
+              error: dispatchIssue,
+              ...(stateStoreIssue ? { stateStoreError: true } : {}),
+              result
+            };
+            retainResult(blocked);
+            await sendOperationalAlert(
+              stateStoreIssue
+                ? `approval_state_read_failed:${maskToken(approvalCode)}`
+                : `approval_send_blocked:${instance.serialNumber || instance.instanceCode}`,
+              [
+                "BOM/ECN邮件自动化告警",
+                stateStoreIssue
+                  ? "问题：已发送状态存储（Upstash）读取失败，无法确认该审批是否已发过；为防止重复发送，本轮未发送。"
+                  : "问题：有一条已通过审批没有发出（被系统拦截，需要人工处理）。",
+                `审批编号：${instance.serialNumber || "未返回"}`,
+                `原因：${dispatchIssue}`,
+                stateStoreIssue
+                  ? "处理：请检查 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN 配置、Upstash 额度或网络；该审批无需手动补发，恢复后下一轮扫描会自动发送。"
+                  : "处理：请核对该审批的组装厂/收件人字段与配置；处理前检查点不会前移，下一轮扫描会自动重试。",
+                `时间：${new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
+              ].join("\n")
+            );
+          } else {
+            retainResult({
+              instanceCode: instance.instanceCode,
+              serialNumber: instance.serialNumber,
+              result
+            });
+          }
         } catch (error) {
           const failed = {
             instanceCode: instance.instanceCode,
@@ -718,6 +752,25 @@ async function sendOperationalAlert(key, text) {
   }
 }
 
+function getApprovalDispatchIssue(result) {
+  const outerStatus = result?.status || "";
+  const inner = result?.result;
+  const innerStatus = inner?.status || "";
+  const reason = String(inner?.reason || result?.reason || "").trim();
+
+  if (outerStatus === "blocked") return reason || "blocked";
+  if (outerStatus === "skipped_non_bom_approval") {
+    const approvalName = result?.source?.name ? `（审批名称：${result.source.name}）` : "";
+    return `审批名称不在 FEISHU_BOM_APPROVAL_NAMES 配置内${approvalName}`;
+  }
+  if (outerStatus === "processed") {
+    if (innerStatus === "blocked") return reason || "blocked";
+    if (innerStatus === "skipped_not_ready") return reason || "skipped_not_ready";
+    if (innerStatus === "received_no_business_fields") return "未解析到业务字段";
+  }
+  return "";
+}
+
 function getApprovalCompletionWindowState(instance, completedAfter) {
   const endTime = Number(instance.endTime || 0);
   if (!Number.isFinite(endTime) || endTime <= 0) {
@@ -755,7 +808,20 @@ export async function sendConfiguredBitableRecord({ sourceName = "", recordId = 
   const fingerprint = createRecordFingerprint(sourceId, recordId, fields);
 
   if (!force) {
-    const businessState = await readPersistentRecordState(businessKey);
+    let businessState;
+    let persistentState;
+    try {
+      businessState = await readPersistentRecordState(businessKey);
+      persistentState = await readPersistentRecordState(recordKey);
+    } catch (error) {
+      return {
+        status: "blocked",
+        reason: `已发送状态读取失败，为防止重复发送本次未发送：${error.message}`,
+        stateStoreError: true,
+        source: describeBitableSource(source),
+        recordId
+      };
+    }
     if (businessState?.status === "sent") {
       return {
         status: "skipped_business_sent",
@@ -765,7 +831,6 @@ export async function sendConfiguredBitableRecord({ sourceName = "", recordId = 
         businessKey: maskBusinessKey(businessKey)
       };
     }
-    const persistentState = await readPersistentRecordState(recordKey);
     if (persistentState?.status === "sent") {
       return {
         status: "skipped_persisted_sent",
@@ -845,7 +910,24 @@ export async function sendConfiguredApprovalInstance({ instanceCode = "", force 
   const fingerprint = createRecordFingerprint("approval", approvalRecord.instanceCode, approvalRecord.fields);
 
   if (!force) {
-    const businessState = await readPersistentRecordState(businessKey);
+    let businessState;
+    let persistentState;
+    try {
+      businessState = await readPersistentRecordState(businessKey);
+      persistentState = await readPersistentRecordState(recordKey);
+    } catch (error) {
+      return {
+        status: "blocked",
+        reason: `已发送状态读取失败，为防止重复发送本次未发送：${error.message}`,
+        stateStoreError: true,
+        source: {
+          name: approvalRecord.approvalName,
+          instanceCode: approvalRecord.instanceCode,
+          serialNumber: approvalRecord.serialNumber,
+          role: "approval_trigger"
+        }
+      };
+    }
     if (businessState?.status === "sent") {
       return {
         status: "skipped_business_sent",
@@ -858,7 +940,6 @@ export async function sendConfiguredApprovalInstance({ instanceCode = "", force 
         businessKey: maskBusinessKey(businessKey)
       };
     }
-    const persistentState = await readPersistentRecordState(recordKey);
     if (persistentState?.status === "sent") {
       return {
         status: "skipped_persisted_sent",
@@ -887,11 +968,23 @@ export async function sendConfiguredApprovalInstance({ instanceCode = "", force 
       sentAt: new Date().toISOString(),
       sentBy: force ? "approval_manual_force" : "approval_manual"
     };
-    await writePersistentRecordState(recordKey, sentState);
-    await writePersistentRecordState(businessKey, {
+    const recordStateStored = await writePersistentRecordState(recordKey, sentState);
+    const businessStateStored = await writePersistentRecordState(businessKey, {
       ...sentState,
       sourceKey: recordKey
     });
+    if (!recordStateStored || !businessStateStored) {
+      await sendOperationalAlert(
+        `approval_sent_state_write_failed:${approvalRecord.serialNumber || approvalRecord.instanceCode}`,
+        [
+          "BOM/ECN邮件自动化告警",
+          "问题：邮件已经发出，但“已发送状态”写入 Upstash 失败，存在重复发送风险。",
+          `审批编号：${approvalRecord.serialNumber || "未返回"}`,
+          "处理：请检查 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN 配置及 Upstash 额度；如状态持续写不进去，下一轮扫描可能重复发送同一封邮件。",
+          `时间：${new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
+        ].join("\n")
+      );
+    }
   }
 
   return {
@@ -1279,6 +1372,9 @@ async function queryApprovalInstances({ approvalCode, startTimeFrom, startTimeTo
 }
 
 async function queryApprovalInstancesForTimeRange({ approvalCode, startTimeFrom, startTimeTo, remainingPages, onPage }) {
+  if (!(remainingPages > 0)) {
+    throw new Error(`Approval query reached the configured page safety limit (${config.approval.queryMaxPages}) before completion`);
+  }
   let pageToken = "";
   let pageCount = 0;
   let totalCount = 0;
@@ -1305,8 +1401,11 @@ async function queryApprovalInstancesForTimeRange({ approvalCode, startTimeFrom,
       || data.data?.nextPageToken
       || "";
     const hasMore = Boolean(data.data?.has_more || data.data?.hasMore || nextPageToken);
-    if (!hasMore || !nextPageToken) {
+    if (!hasMore) {
       return { pageCount, totalCount };
+    }
+    if (!nextPageToken) {
+      throw new Error("Approval query reported more pages without returning a page_token");
     }
     pageToken = nextPageToken;
   }
@@ -1556,14 +1655,17 @@ function maskToken(value) {
 }
 
 async function readPersistentRecordState(recordKey) {
-  if (!isUpstashConfigured()) return null;
+  if (!isUpstashConfigured()) {
+    throw new Error("Upstash 未配置（UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN），无法读取已发送状态");
+  }
 
+  const data = await upstashRequest(`/get/${encodeURIComponent(getPersistentRecordStateKey(recordKey))}`);
+  if (data.result === null || data.result === undefined || data.result === "") return null;
+  if (typeof data.result === "object") return data.result;
   try {
-    const data = await upstashRequest(`/get/${encodeURIComponent(getPersistentRecordStateKey(recordKey))}`);
-    if (data.result === null || data.result === undefined || data.result === "") return null;
-    return typeof data.result === "object" ? data.result : JSON.parse(String(data.result));
-  } catch {
-    return null;
+    return JSON.parse(String(data.result));
+  } catch (error) {
+    throw new Error(`Upstash 状态数据不是有效 JSON：${error.message}`);
   }
 }
 

@@ -1,4 +1,5 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { config, configQualityIssues, missingRequiredConfig } from "./config.js";
@@ -80,9 +81,20 @@ function sendHtml(res, statusCode, html) {
   res.end(html);
 }
 
+const MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024;
+
 async function readBody(req) {
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_REQUEST_BODY_BYTES) {
+      const error = new Error("request body too large");
+      error.statusCode = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
   const raw = Buffer.concat(chunks).toString("utf8");
   return raw ? JSON.parse(raw) : {};
 }
@@ -318,17 +330,24 @@ async function runOperationalSelfCheck({ notify = true } = {}) {
   return result;
 }
 
+function safeTokenEquals(left, right) {
+  const a = Buffer.from(String(left || ""));
+  const b = Buffer.from(String(right || ""));
+  return a.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 async function handleFeishuWebhook(req, res) {
   const body = await readBody(req);
+  const providedToken = body?.token || body?.header?.token || "";
 
   if (body.type === "url_verification" && body.challenge) {
-    if (config.feishu.verificationToken && body.token !== config.feishu.verificationToken) {
+    if (!safeTokenEquals(providedToken, config.feishu.verificationToken)) {
       return sendJson(res, 403, { error: "invalid verification token" });
     }
     return sendJson(res, 200, { challenge: body.challenge });
   }
 
-  if (config.feishu.verificationToken && body.token && body.token !== config.feishu.verificationToken) {
+  if (!safeTokenEquals(providedToken, config.feishu.verificationToken)) {
     return sendJson(res, 403, { error: "invalid event token" });
   }
 
@@ -363,7 +382,9 @@ async function handleFeishuWebhook(req, res) {
   return sendJson(res, 200, result);
 }
 
-async function handleDemoSend(req, res) {
+async function handleDemoSend(req, res, url) {
+  if (!assertDebugToken(req, url)) return sendJson(res, 403, { error: "forbidden" });
+
   const record = await readBody(req);
   const result = await processBusinessRecord(record);
   appendLog({ type: "demo_send", result });
@@ -594,7 +615,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/demo/send") {
-      return await handleDemoSend(req, res);
+      return await handleDemoSend(req, res, url);
     }
 
     if ((req.method === "GET" || req.method === "POST") && url.pathname === "/sync/bitable") {
@@ -638,7 +659,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 404, { error: "not found" });
   } catch (error) {
     appendLog({ type: "error", message: error.message, stack: error.stack });
-    return sendJson(res, 500, { error: error.message });
+    return sendJson(res, error.statusCode || 500, { error: error.message });
   }
 });
 
