@@ -8,6 +8,8 @@ const recordStatusByKey = new Map();
 const approvalFormFieldCache = new Map();
 const contactEmailCache = new Map();
 const operationalAlertSentAt = new Map();
+const inFlightBusinessSends = new Map();
+const UPSTASH_REQUEST_TIMEOUT_MS = 15_000;
 const serviceStartedAt = Date.now();
 let recipientConfigCache = {
   expiresAt: 0,
@@ -325,30 +327,40 @@ export async function processBusinessRecord(record, options = {}) {
     };
   }
 
-  const attachments = await downloadMailAttachments(attachmentRefs);
-  const result = await sendFeishuMail({
-    to: route.to,
-    cc: route.cc,
-    subject,
-    html,
-    attachments
-  });
-  const groupSync = await syncMailToFeishuGroup({ record, route, subject, attachments });
+  const businessSendKey = getBusinessSendStateKey(record);
+  const inFlight = inFlightBusinessSends.get(businessSendKey);
+  if (inFlight) return inFlight;
 
-  return {
-    status: "sent",
-    assemblyFactory: route.assemblyFactory,
-    to: route.to,
-    cc: route.cc,
-    fixedRecipients: route.fixedRecipients,
-    dynamicRecipients: route.dynamicRecipients,
-    dynamicRecipientErrors: route.dynamicRecipientErrors,
-    factoryRecipients: route.factoryRecipients,
-    factoryRecipientsEnabled: route.factoryRecipientsEnabled,
-    attachments: attachments.map((item) => ({ filename: item.filename, bytes: item.content.length })),
-    result,
-    groupSync
-  };
+  const sendPromise = (async () => {
+    const attachments = await downloadMailAttachments(attachmentRefs);
+    const result = await sendFeishuMail({
+      to: route.to,
+      cc: route.cc,
+      subject,
+      html,
+      attachments
+    });
+    const groupSync = await syncMailToFeishuGroup({ record, route, subject, attachments });
+
+    return {
+      status: "sent",
+      assemblyFactory: route.assemblyFactory,
+      to: route.to,
+      cc: route.cc,
+      fixedRecipients: route.fixedRecipients,
+      dynamicRecipients: route.dynamicRecipients,
+      dynamicRecipientErrors: route.dynamicRecipientErrors,
+      factoryRecipients: route.factoryRecipients,
+      factoryRecipientsEnabled: route.factoryRecipientsEnabled,
+      attachments: attachments.map((item) => ({ filename: item.filename, bytes: item.content.length })),
+      result,
+      groupSync
+    };
+  })().finally(() => {
+    inFlightBusinessSends.delete(businessSendKey);
+  });
+  inFlightBusinessSends.set(businessSendKey, sendPromise);
+  return sendPromise;
 }
 
 export function createRecordFingerprint(sourceId, recordId, fields) {
@@ -1699,14 +1711,23 @@ function isUpstashConfigured() {
 
 async function upstashRequest(pathname, options = {}) {
   const baseUrl = config.upstash.redisRestUrl.replace(/\/+$/, "");
-  const response = await fetch(`${baseUrl}${pathname}`, {
-    ...options,
-    headers: {
-      authorization: `Bearer ${config.upstash.redisRestToken}`,
-      "content-type": "text/plain; charset=utf-8",
-      ...(options.headers || {})
+  let response;
+  try {
+    response = await fetch(`${baseUrl}${pathname}`, {
+      ...options,
+      signal: options.signal || AbortSignal.timeout(UPSTASH_REQUEST_TIMEOUT_MS),
+      headers: {
+        authorization: `Bearer ${config.upstash.redisRestToken}`,
+        "content-type": "text/plain; charset=utf-8",
+        ...(options.headers || {})
+      }
+    });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error(`Upstash Redis request timed out after ${Math.round(UPSTASH_REQUEST_TIMEOUT_MS / 1000)}s`);
     }
-  });
+    throw error;
+  }
 
   const text = await response.text();
   let data = {};

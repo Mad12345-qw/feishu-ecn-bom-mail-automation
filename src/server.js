@@ -121,6 +121,8 @@ const approvalSyncState = {
 };
 
 const operationalAlertSentAt = new Map();
+const pendingOAuthStates = new Map();
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
 function publicApprovalSyncState() {
   return {
@@ -393,7 +395,7 @@ async function handleDemoSend(req, res, url) {
 
 async function handleBitableSync(req, res, url) {
   const token = url.searchParams.get("token") || req.headers["x-debug-token"];
-  if (!config.feishu.verificationToken || token !== config.feishu.verificationToken) {
+  if (!safeTokenEquals(token, config.feishu.verificationToken)) {
     return sendJson(res, 403, { error: "forbidden" });
   }
 
@@ -410,7 +412,7 @@ async function handleBitableSync(req, res, url) {
 
 async function handleApprovalSync(req, res, url) {
   const token = url.searchParams.get("token") || req.headers["x-debug-token"];
-  if (!config.feishu.verificationToken || token !== config.feishu.verificationToken) {
+  if (!safeTokenEquals(token, config.feishu.verificationToken)) {
     return sendJson(res, 403, { error: "forbidden" });
   }
 
@@ -429,12 +431,44 @@ async function handleApprovalSync(req, res, url) {
     });
   }
 
-  const result = await syncConfiguredApprovalInstances();
-  const compact = url.searchParams.get("full") !== "true";
-  const summary = summarizeSyncResult(result);
-  const response = compact ? summary : result;
-  appendLog({ type: "approval_sync", compact, result: summary });
-  return sendJsonWithSizeGuard(res, 200, response, summary);
+  if (approvalSyncState.running) {
+    appendLog({ type: "approval_sync_request", mode: "wait", status: "already_running", state: publicApprovalSyncState() });
+    return sendJson(res, 200, {
+      status: "already_running",
+      mode: "wait",
+      message: "Approval sync is already running. Retry after it finishes.",
+      state: publicApprovalSyncState()
+    });
+  }
+
+  approvalSyncState.running = true;
+  approvalSyncState.startedAt = new Date().toISOString();
+  approvalSyncState.lastTrigger = "manual_wait";
+  approvalSyncState.finishedAt = null;
+  approvalSyncState.lastStatus = "running";
+  approvalSyncState.lastError = null;
+
+  try {
+    const result = await syncConfiguredApprovalInstances();
+    const summary = summarizeSyncResult(result);
+    approvalSyncState.lastStatus = result.status || "synced";
+    approvalSyncState.lastSummary = summary;
+    if (result.status === "synced") {
+      approvalSyncState.lastSuccessAt = new Date().toISOString();
+    }
+    const compact = url.searchParams.get("full") !== "true";
+    const response = compact ? summary : result;
+    appendLog({ type: "approval_sync", trigger: "manual_wait", mode: "wait", compact, result: summary });
+    return sendJsonWithSizeGuard(res, 200, response, summary);
+  } catch (error) {
+    approvalSyncState.lastStatus = "failed";
+    approvalSyncState.lastError = error.message;
+    appendLog({ type: "approval_sync", trigger: "manual_wait", mode: "wait", error: error.message, stack: error.stack });
+    throw error;
+  } finally {
+    approvalSyncState.running = false;
+    approvalSyncState.finishedAt = new Date().toISOString();
+  }
 }
 
 async function handleTestMail(req, res, url) {
@@ -476,6 +510,12 @@ async function handleSendApprovalInstance(req, res, url) {
 
 async function handleUserTokenEnvExport(req, res, url) {
   if (!assertDebugToken(req, url)) return sendJson(res, 403, { error: "forbidden" });
+  if (process.env.ALLOW_USER_TOKEN_ENV_EXPORT !== "true") {
+    return sendJson(res, 403, {
+      error: "token_env_export_disabled",
+      hint: "This migration-only endpoint is disabled. Set ALLOW_USER_TOKEN_ENV_EXPORT=true in the service environment to enable it."
+    });
+  }
 
   const result = await exportUserTokenForRenderEnv();
   appendLog({
@@ -489,10 +529,7 @@ async function handleUserTokenEnvExport(req, res, url) {
 
 function assertDebugToken(req, url) {
   const token = url.searchParams.get("token") || req.headers["x-debug-token"];
-  if (!config.feishu.verificationToken || token !== config.feishu.verificationToken) {
-    return false;
-  }
-  return true;
+  return safeTokenEquals(token, config.feishu.verificationToken);
 }
 
 function getPublicBaseUrl(req) {
@@ -506,6 +543,11 @@ function handleOAuthStart(req, res, url) {
 
   const redirectUri = `${getPublicBaseUrl(req)}/oauth/feishu/callback`;
   const state = createOAuthState();
+  const now = Date.now();
+  for (const [key, expiresAt] of pendingOAuthStates) {
+    if (expiresAt <= now) pendingOAuthStates.delete(key);
+  }
+  pendingOAuthStates.set(state, now + OAUTH_STATE_TTL_MS);
   const authUrl = buildFeishuOAuthUrl({ redirectUri, state });
   appendLog({ type: "oauth_start", redirectUri });
 
@@ -515,11 +557,20 @@ function handleOAuthStart(req, res, url) {
   <p>请使用客户公用发件邮箱账号完成授权。</p>
   <p>如果提示 redirect_uri 不匹配，请先在飞书开放平台添加：</p>
   <pre>${escapeHtml(redirectUri)}</pre>
+  <p>授权链接有效期 10 分钟，过期请重新打开本页面。</p>
   <p><a href="${escapeHtml(authUrl)}">点击开始授权</a></p>
 </body></html>`);
 }
 
 async function handleOAuthCallback(req, res, url) {
+  const state = url.searchParams.get("state") || "";
+  const stateExpiresAt = pendingOAuthStates.get(state);
+  pendingOAuthStates.delete(state);
+  if (!state || !stateExpiresAt || stateExpiresAt <= Date.now()) {
+    appendLog({ type: "oauth_callback", status: "rejected_invalid_state" });
+    return sendHtml(res, 400, "<p>授权失败：授权链接已失效或 state 校验不通过，请重新打开授权链接再试一次。</p>");
+  }
+
   const code = url.searchParams.get("code");
   if (!code) {
     return sendHtml(res, 400, "<p>授权失败：没有收到 code。</p>");
@@ -542,11 +593,20 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/health") {
       const staleRecovery = recoverStaleApprovalSync("health_stale_recovery");
+      const publicStatus = {
+        ok: true,
+        service: "feishu-ecn-bom-mail-automation",
+        time: new Date().toISOString(),
+        approvalSyncRunning: approvalSyncState.running
+      };
+      if (!assertDebugToken(req, url)) {
+        return sendJson(res, 200, publicStatus);
+      }
+
       const envQualityIssues = configQualityIssues();
       const userMailAuth = await getUserAuthStatus();
       return sendJson(res, 200, {
-        ok: true,
-        service: "feishu-ecn-bom-mail-automation",
+        ...publicStatus,
         missingConfig: missingRequiredConfig(),
         envQualityOk: envQualityIssues.length === 0,
         envQualityIssues,
@@ -604,7 +664,7 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/debug/events") {
       const token = url.searchParams.get("token") || req.headers["x-debug-token"];
-      if (!config.feishu.verificationToken || token !== config.feishu.verificationToken) {
+      if (!safeTokenEquals(token, config.feishu.verificationToken)) {
         return sendJson(res, 403, { error: "forbidden" });
       }
       return sendJson(res, 200, { events: readRecentEvents() });

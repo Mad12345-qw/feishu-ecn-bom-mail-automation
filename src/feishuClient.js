@@ -8,6 +8,23 @@ const FEISHU_AUTH_URL = "https://accounts.feishu.cn/open-apis/authen/v1/authoriz
 const USER_TOKEN_PATH = path.join(config.rootDir, "data", "feishu-user-token.json");
 const USER_TOKEN_ENV_KEY = "FEISHU_USER_TOKEN_B64";
 const USER_TOKEN_REFRESH_LEEWAY_MS = 30 * 60 * 1000;
+const FEISHU_JSON_TIMEOUT_MS = 30_000;
+const FEISHU_BINARY_TIMEOUT_MS = 120_000;
+const UPSTASH_TIMEOUT_MS = 15_000;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs) {
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: options.signal || AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw error;
+  }
+}
 
 let cachedTenantToken = null;
 let cachedTenantTokenExpiresAt = 0;
@@ -15,13 +32,13 @@ let cachedUserToken = null;
 let userTokenRefreshPromise = null;
 
 async function requestJson(url, options = {}) {
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     ...options,
     headers: {
       "content-type": "application/json; charset=utf-8",
       ...(options.headers || {})
     }
-  });
+  }, FEISHU_JSON_TIMEOUT_MS);
   const text = await response.text();
   let data = {};
   try {
@@ -38,7 +55,7 @@ async function requestJson(url, options = {}) {
 }
 
 async function requestBinary(url, options = {}) {
-  const response = await fetch(url, options);
+  const response = await fetchWithTimeout(url, options, FEISHU_BINARY_TIMEOUT_MS);
   const contentType = response.headers.get("content-type") || "application/octet-stream";
   const content = Buffer.from(await response.arrayBuffer());
 
@@ -435,14 +452,14 @@ async function writeUserTokenToUpstash(token) {
 
 async function upstashRequest(pathname, options = {}) {
   const baseUrl = config.upstash.redisRestUrl.replace(/\/+$/, "");
-  const response = await fetch(`${baseUrl}${pathname}`, {
+  const response = await fetchWithTimeout(`${baseUrl}${pathname}`, {
     ...options,
     headers: {
       authorization: `Bearer ${config.upstash.redisRestToken}`,
       "content-type": "text/plain; charset=utf-8",
       ...(options.headers || {})
     }
-  });
+  }, UPSTASH_TIMEOUT_MS);
 
   const text = await response.text();
   let data = {};
