@@ -143,6 +143,13 @@ APPROVAL_STARTUP_SYNC_DELAY_SECONDS=10
 APPROVAL_SYNC_STALE_MINUTES=20
 ```
 
+单封邮件的附件保护上限（默认 30 个、25MB），超过时会中止发送并发出告警，避免超大附件拖垮免费实例内存：
+
+```text
+MAX_ATTACHMENT_COUNT=30
+MAX_TOTAL_ATTACHMENT_BYTES=26214400
+```
+
 GitHub Actions 备用调用使用仓库 Secret `APPROVAL_SYNC_URL` 保存完整的受保护同步地址，并用仓库 Variable `APPROVAL_SYNC_SCHEDULER_ENABLED=true` 启用。部署检查期间可暂时设为 `false`，避免未确认的历史审批立即补发。
 
 GitHub 会在公共仓库连续 60 天没有活动时自动停用计划任务。`.github/workflows/repository-activity-keepalive.yml` 每月只更新时间戳文件，防止审批补扫任务再次因仓库不活跃而被关闭；该动作不修改业务配置和客户数据。
