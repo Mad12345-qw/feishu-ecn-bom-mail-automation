@@ -16,6 +16,32 @@ let recipientConfigCache = {
   value: null
 };
 
+const MAX_PROCESSED_RECORD_FINGERPRINTS = 5000;
+const MAX_RECORD_STATUS_ENTRIES = 5000;
+const MAX_APPROVAL_FORM_CACHE_ENTRIES = 300;
+const APPROVAL_FORM_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_CONTACT_EMAIL_CACHE_ENTRIES = 2000;
+const MAX_OPERATIONAL_ALERT_ENTRIES = 500;
+const BITABLE_LIST_CACHE_TTL_MS = 60_000;
+const MAX_BITABLE_LIST_CACHE_ENTRIES = 20;
+const bitableListCache = new Map();
+
+function setBoundedMap(map, key, value, maxEntries) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+function addBoundedSet(set, value, maxEntries) {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > maxEntries) {
+    set.delete(set.values().next().value);
+  }
+}
+
 function getField(source, key) {
   const configured = config.fieldMapping[key] || key;
   const fieldNames = Array.isArray(configured) ? configured : [configured];
@@ -757,7 +783,7 @@ async function sendOperationalAlert(key, text) {
       chatId: config.feishu.syncChatId,
       text
     });
-    operationalAlertSentAt.set(key, now);
+    setBoundedMap(operationalAlertSentAt, key, now, MAX_OPERATIONAL_ALERT_ENTRIES);
     return { status: "sent", result };
   } catch (error) {
     return { status: "failed", error: error.message };
@@ -867,11 +893,23 @@ export async function sendConfiguredBitableRecord({ sourceName = "", recordId = 
       sentAt: new Date().toISOString(),
       sentBy: force ? "manual_force" : "manual"
     };
-    await writePersistentRecordState(recordKey, sentState);
-    await writePersistentRecordState(businessKey, {
+    const recordStateStored = await writePersistentRecordState(recordKey, sentState);
+    const businessStateStored = await writePersistentRecordState(businessKey, {
       ...sentState,
       sourceKey: recordKey
     });
+    if (!recordStateStored || !businessStateStored) {
+      await sendOperationalAlert(
+        `bitable_sent_state_write_failed:${recordId}`,
+        [
+          "BOM/ECN邮件自动化告警",
+          "问题：邮件已经发出，但“已发送状态”写入 Upstash 失败，存在重复发送风险。",
+          `记录：${source.name} / ${recordId}`,
+          "处理：请检查 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN 配置及 Upstash 额度；如状态持续写不进去，下一轮扫描可能重复发送同一封邮件。",
+          `时间：${new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
+        ].join("\n")
+      );
+    }
   }
 
   return {
@@ -1044,7 +1082,7 @@ export async function processApprovalInstanceEvent(eventBody) {
 async function listConfiguredLookupRecords() {
   const lookupRecords = [];
   for (const source of config.bitable.sources.filter(isLookupSource)) {
-    const items = await listBitableRecords(source);
+    const items = await listBitableRecordsCached(source);
     lookupRecords.push(...items.map((item) => ({
       source,
       recordId: item.record_id || item.id || "",
@@ -1057,7 +1095,7 @@ async function listConfiguredLookupRecords() {
 async function listConfiguredTriggerRecords() {
   const triggerRecords = [];
   for (const source of config.bitable.sources.filter(isTriggerSource)) {
-    const items = await listBitableRecords(source);
+    const items = await listBitableRecordsCached(source);
     triggerRecords.push(...items.map((item) => ({
       source,
       recordId: item.record_id || item.id || "",
@@ -1086,6 +1124,23 @@ async function listBitableRecords(source) {
   } while (pageToken);
 
   return items;
+}
+
+async function listBitableRecordsCached(source) {
+  const cacheKey = getBitableSourceId(source);
+  const now = Date.now();
+  const cached = bitableListCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) return cached.promise;
+
+  const promise = listBitableRecords(source);
+  const entry = { expiresAt: now + BITABLE_LIST_CACHE_TTL_MS, promise };
+  setBoundedMap(bitableListCache, cacheKey, entry, MAX_BITABLE_LIST_CACHE_ENTRIES);
+  promise.catch(() => {
+    if (bitableListCache.get(cacheKey) === entry) {
+      bitableListCache.delete(cacheKey);
+    }
+  });
+  return promise;
 }
 
 async function hydrateBitableRecord(source, item) {
@@ -1129,16 +1184,16 @@ async function syncBitableSource(source, items, lookupRecords) {
     if (config.bitable.skipExistingOnStart && !bootstrappedBitableSources.has(sourceId)) {
       const recentReady = isRecentReadyDuringBootstrap(fields, readiness);
       if (!recentReady) {
-        processedRecordFingerprints.add(fingerprint);
-        recordStatusByKey.set(recordKey, readiness.statusText);
+        addBoundedSet(processedRecordFingerprints, fingerprint, MAX_PROCESSED_RECORD_FINGERPRINTS);
+        setBoundedMap(recordStatusByKey, recordKey, readiness.statusText, MAX_RECORD_STATUS_ENTRIES);
         results.push({ recordId, status: "skipped_baseline" });
         continue;
       }
     }
 
     if (readiness.ok && isReadyStatus(previousStatus)) {
-      processedRecordFingerprints.add(fingerprint);
-      recordStatusByKey.set(recordKey, readiness.statusText);
+      addBoundedSet(processedRecordFingerprints, fingerprint, MAX_PROCESSED_RECORD_FINGERPRINTS);
+      setBoundedMap(recordStatusByKey, recordKey, readiness.statusText, MAX_RECORD_STATUS_ENTRIES);
       results.push({ recordId, status: "skipped_already_ready", approvalStatus: readiness.statusText });
       continue;
     }
@@ -1146,8 +1201,8 @@ async function syncBitableSource(source, items, lookupRecords) {
     try {
       const businessState = await readPersistentRecordState(businessKey);
       if (businessState?.status === "sent") {
-        processedRecordFingerprints.add(fingerprint);
-        recordStatusByKey.set(recordKey, readiness.statusText);
+        addBoundedSet(processedRecordFingerprints, fingerprint, MAX_PROCESSED_RECORD_FINGERPRINTS);
+        setBoundedMap(recordStatusByKey, recordKey, readiness.statusText, MAX_RECORD_STATUS_ENTRIES);
         results.push({
           recordId,
           status: "skipped_business_sent",
@@ -1158,8 +1213,8 @@ async function syncBitableSource(source, items, lookupRecords) {
       }
       const persistentState = await readPersistentRecordState(recordKey);
       if (persistentState?.status === "sent") {
-        processedRecordFingerprints.add(fingerprint);
-        recordStatusByKey.set(recordKey, readiness.statusText);
+        addBoundedSet(processedRecordFingerprints, fingerprint, MAX_PROCESSED_RECORD_FINGERPRINTS);
+        setBoundedMap(recordStatusByKey, recordKey, readiness.statusText, MAX_RECORD_STATUS_ENTRIES);
         results.push({
           recordId,
           status: "skipped_persisted_sent",
@@ -1175,8 +1230,8 @@ async function syncBitableSource(source, items, lookupRecords) {
         routeRecord: fields
       });
       if (result.status !== "blocked") {
-        processedRecordFingerprints.add(fingerprint);
-        recordStatusByKey.set(recordKey, readiness.statusText);
+        addBoundedSet(processedRecordFingerprints, fingerprint, MAX_PROCESSED_RECORD_FINGERPRINTS);
+        setBoundedMap(recordStatusByKey, recordKey, readiness.statusText, MAX_RECORD_STATUS_ENTRIES);
       }
       if (result.status === "sent") {
         const sentState = {
@@ -1185,11 +1240,23 @@ async function syncBitableSource(source, items, lookupRecords) {
           statusText: readiness.statusText,
           sentAt: new Date().toISOString()
         };
-        await writePersistentRecordState(recordKey, sentState);
-        await writePersistentRecordState(businessKey, {
+        const recordStateStored = await writePersistentRecordState(recordKey, sentState);
+        const businessStateStored = await writePersistentRecordState(businessKey, {
           ...sentState,
           sourceKey: recordKey
         });
+        if (!recordStateStored || !businessStateStored) {
+          await sendOperationalAlert(
+            `bitable_sent_state_write_failed:${recordId}`,
+            [
+              "BOM/ECN邮件自动化告警",
+              "问题：邮件已经发出，但“已发送状态”写入 Upstash 失败，存在重复发送风险。",
+              `记录：${source.name} / ${recordId}`,
+              "处理：请检查 UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN 配置及 Upstash 额度；如状态持续写不进去，下一轮扫描可能重复发送同一封邮件。",
+              `时间：${new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}`
+            ].join("\n")
+          );
+        }
       }
       results.push({ recordId, result });
     } catch (error) {
@@ -1297,12 +1364,21 @@ async function enrichFieldsFromApprovalForm(fields) {
   const instanceCode = extractApprovalInstanceCodeFromSourceId(fields?.SourceID || "");
   if (!instanceCode) return fields;
 
-  if (!approvalFormFieldCache.has(instanceCode)) {
-    approvalFormFieldCache.set(instanceCode, fetchApprovalFormFields(instanceCode));
+  const now = Date.now();
+  let entry = approvalFormFieldCache.get(instanceCode);
+  if (!entry || entry.expiresAt <= now) {
+    const promise = fetchApprovalFormFields(instanceCode);
+    entry = { expiresAt: now + APPROVAL_FORM_CACHE_TTL_MS, promise };
+    setBoundedMap(approvalFormFieldCache, instanceCode, entry, MAX_APPROVAL_FORM_CACHE_ENTRIES);
+    promise.catch(() => {
+      if (approvalFormFieldCache.get(instanceCode) === entry) {
+        approvalFormFieldCache.delete(instanceCode);
+      }
+    });
   }
 
   try {
-    const formFields = await approvalFormFieldCache.get(instanceCode);
+    const formFields = await entry.promise;
     return mergeFieldsWithoutBlankOverwrite(fields, formFields);
   } catch {
     return fields;
@@ -2233,6 +2309,9 @@ async function downloadMailAttachments(attachmentRefs) {
   const attachments = [];
   const downloadedRefs = new Set();
   const downloadedAttachmentHashes = new Set();
+  const maxAttachmentCount = config.operations.maxAttachmentCount;
+  const maxTotalBytes = config.operations.maxTotalAttachmentBytes;
+  let totalBytes = 0;
   const pushAttachment = (attachment) => {
     const hash = crypto
       .createHash("sha256")
@@ -2240,8 +2319,19 @@ async function downloadMailAttachments(attachmentRefs) {
       .digest("hex");
     const key = `${attachment.filename}:${hash}`;
     if (downloadedAttachmentHashes.has(key)) return;
+
+    const nextCount = attachments.length + 1;
+    const nextTotalBytes = totalBytes + attachment.content.length;
+    if (nextCount > maxAttachmentCount) {
+      throw new Error(`附件数量超过上限：最多 ${maxAttachmentCount} 个（第 ${nextCount} 个：${attachment.filename}）。请拆分附件后重试，或调整 MAX_ATTACHMENT_COUNT`);
+    }
+    if (nextTotalBytes > maxTotalBytes) {
+      throw new Error(`附件总大小超过上限：${(nextTotalBytes / 1024 / 1024).toFixed(1)}MB > ${(maxTotalBytes / 1024 / 1024).toFixed(1)}MB（${attachment.filename}）。请拆分附件后重试，或调整 MAX_TOTAL_ATTACHMENT_BYTES`);
+    }
+
     downloadedAttachmentHashes.add(key);
     attachments.push(attachment);
+    totalBytes = nextTotalBytes;
   };
 
   for (const ref of attachmentRefs) {
@@ -2582,7 +2672,7 @@ async function resolveContactEmail(ref) {
     getMappedContactEmail(user.open_id),
     getMappedContactEmail(user.union_id)
   ])[0] || "";
-  contactEmailCache.set(cacheKey, email);
+  setBoundedMap(contactEmailCache, cacheKey, email, MAX_CONTACT_EMAIL_CACHE_ENTRIES);
   return email;
 }
 

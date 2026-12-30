@@ -38,7 +38,9 @@ const CONFIG_AUDIT_KEYS = [
   "UPSTASH_REDIS_REST_URL",
   "UPSTASH_REDIS_REST_TOKEN",
   "UPSTASH_FEISHU_USER_TOKEN_KEY",
-  "OP_ALERT_COOLDOWN_MINUTES"
+  "OP_ALERT_COOLDOWN_MINUTES",
+  "MAX_TOTAL_ATTACHMENT_BYTES",
+  "MAX_ATTACHMENT_COUNT"
 ];
 
 function loadDotEnv() {
@@ -86,6 +88,11 @@ function parseBoolean(value, fallback) {
 function parseNumber(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parsePositiveNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function hasSuspiciousText(value) {
@@ -226,7 +233,9 @@ export const config = {
     syncStaleMinutes: parseNumber(process.env.APPROVAL_SYNC_STALE_MINUTES, 20)
   },
   operations: {
-    alertCooldownMinutes: parseNumber(process.env.OP_ALERT_COOLDOWN_MINUTES, 30)
+    alertCooldownMinutes: parseNumber(process.env.OP_ALERT_COOLDOWN_MINUTES, 30),
+    maxTotalAttachmentBytes: parsePositiveNumber(process.env.MAX_TOTAL_ATTACHMENT_BYTES, 25 * 1024 * 1024),
+    maxAttachmentCount: parsePositiveNumber(process.env.MAX_ATTACHMENT_COUNT, 30)
   },
   safeTestMode: parseBoolean(process.env.SAFE_TEST_MODE, true),
   emailDryRun: parseBoolean(process.env.EMAIL_DRY_RUN, true),

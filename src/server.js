@@ -69,8 +69,7 @@ function summarizeSyncResult(result) {
         queryPageCount: source.queryPageCount,
         queryTotalCount: source.queryTotalCount,
         error: source.error,
-        resultCount: Array.isArray(source.results) ? source.results.length : 0,
-        resultSampleTruncated: source.resultSampleTruncated
+        resultCount: Array.isArray(source.results) ? source.results.length : 0
       }))
       : []
   };
@@ -99,12 +98,23 @@ async function readBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
+const LOG_FILE_MAX_BYTES = 2 * 1024 * 1024;
+const LOG_FILE_KEEP_LINES = 1000;
+
 function appendLog(entry) {
-  fs.mkdirSync(path.join(config.rootDir, "logs"), { recursive: true });
-  const logPath = path.join(config.rootDir, "logs", "events.jsonl");
   const payload = { time: new Date().toISOString(), ...entry };
-  fs.appendFileSync(logPath, `${JSON.stringify(payload)}\n`, "utf8");
   console.log(JSON.stringify(payload));
+  try {
+    fs.mkdirSync(path.join(config.rootDir, "logs"), { recursive: true });
+    const logPath = path.join(config.rootDir, "logs", "events.jsonl");
+    fs.appendFileSync(logPath, `${JSON.stringify(payload)}\n`, "utf8");
+    if (fs.statSync(logPath).size > LOG_FILE_MAX_BYTES) {
+      const lines = fs.readFileSync(logPath, "utf8").split(/\r?\n/).filter(Boolean);
+      fs.writeFileSync(logPath, `${lines.slice(-LOG_FILE_KEEP_LINES).join("\n")}\n`, "utf8");
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ time: new Date().toISOString(), type: "log_write_error", error: error.message }));
+  }
 }
 
 const serviceStartedAt = Date.now();
@@ -263,7 +273,11 @@ async function sendOperationalAlert(key, text) {
       chatId: config.feishu.syncChatId,
       text
     });
+    operationalAlertSentAt.delete(key);
     operationalAlertSentAt.set(key, now);
+    while (operationalAlertSentAt.size > 200) {
+      operationalAlertSentAt.delete(operationalAlertSentAt.keys().next().value);
+    }
     appendLog({ type: "operational_alert", key, status: "sent" });
     return { status: "sent", result };
   } catch (error) {
