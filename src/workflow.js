@@ -1,11 +1,14 @@
 import crypto from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { config } from "./config.js";
 import { downloadDirectUrlAttachment, downloadFeishuMediaWithUserFallback, exportFeishuDriveFile, feishuApi, getUserAuthStatus, sendFeishuChatText, sendFeishuMail } from "./feishuClient.js";
 
 const processedEventIds = new Set();
 const processedRecordFingerprints = new Set();
 const recordStatusByKey = new Map();
-const approvalFormFieldCache = new Map();
+const approvalFormFieldRequests = new Map();
 const contactEmailCache = new Map();
 const operationalAlertSentAt = new Map();
 const serviceStartedAt = Date.now();
@@ -323,14 +326,7 @@ export async function processBusinessRecord(record, options = {}) {
     };
   }
 
-  const attachments = await downloadMailAttachments(attachmentRefs);
-  const result = await sendFeishuMail({
-    to: route.to,
-    cc: route.cc,
-    subject,
-    html,
-    attachments
-  });
+  const { result, attachments } = await sendMailWithAttachments(attachmentRefs, { to: route.to, cc: route.cc, subject, html });
   const groupSync = await syncMailToFeishuGroup({ record, route, subject, attachments });
 
   return {
@@ -343,7 +339,7 @@ export async function processBusinessRecord(record, options = {}) {
     dynamicRecipientErrors: route.dynamicRecipientErrors,
     factoryRecipients: route.factoryRecipients,
     factoryRecipientsEnabled: route.factoryRecipientsEnabled,
-    attachments: attachments.map((item) => ({ filename: item.filename, bytes: item.content.length })),
+    attachments,
     result,
     groupSync
   };
@@ -393,50 +389,24 @@ export async function syncConfiguredBitableRecords() {
 
   const sources = [];
   const results = [];
-  const snapshots = [];
   for (const source of config.bitable.sources) {
-    try {
-      snapshots.push({
-        source,
-        items: await listBitableRecords(source)
-      });
-    } catch (error) {
-      snapshots.push({
-        source,
-        error: error.message,
-        items: []
-      });
-    }
-  }
-
-  const lookupRecords = snapshots
-    .filter((snapshot) => !snapshot.error && isLookupSource(snapshot.source))
-    .flatMap((snapshot) => snapshot.items.map((item) => ({
-      source: snapshot.source,
-      recordId: item.record_id || item.id || "",
-      fields: item.fields || {}
-    })));
-
-  for (const snapshot of snapshots) {
     let sourceResult;
-    if (snapshot.error) {
+    try {
+      if (isTriggerSource(source)) {
+        sourceResult = await syncBitableSource(source, iterateBitableRecords(source));
+      } else {
+        let total = 0;
+        for await (const item of iterateBitableRecords(source, false)) total += 1;
+        sourceResult = { source: describeBitableSource(source), total, processed: 0, role: "lookup", results: [] };
+      }
+    } catch (error) {
       sourceResult = {
-        source: describeBitableSource(snapshot.source),
+        source: describeBitableSource(source),
         total: 0,
         processed: 0,
-        error: snapshot.error,
+        error: error.message,
         results: []
       };
-    } else if (!isTriggerSource(snapshot.source)) {
-      sourceResult = {
-        source: describeBitableSource(snapshot.source),
-        total: snapshot.items.length,
-        processed: 0,
-        role: "lookup",
-        results: []
-      };
-    } else {
-      sourceResult = await syncBitableSource(snapshot.source, snapshot.items, lookupRecords);
     }
 
     sources.push(sourceResult);
@@ -452,13 +422,20 @@ export async function syncConfiguredBitableRecords() {
     status: sources.some((source) => source.error) ? "partial" : "synced",
     sourceCount: sources.length,
     total: sources.reduce((sum, source) => sum + source.total, 0),
-    processed: results.filter((item) => item.result).length,
+    processed: sources.reduce((sum, source) => sum + source.processed, 0),
     sources,
     results
   };
 }
 
-export async function syncConfiguredApprovalInstances() {
+let approvalScan;
+
+export function syncConfiguredApprovalInstances() {
+  approvalScan ??= runApprovalScan().finally(() => { approvalScan = undefined; });
+  return approvalScan;
+}
+
+async function runApprovalScan() {
   if (!config.approval.bomApprovalCodes.length) {
     return {
       status: "blocked",
@@ -744,10 +721,7 @@ export async function sendConfiguredBitableRecord({ sourceName = "", recordId = 
     return { status: "blocked", reason: `${source.name} 不是邮件触发表`, source: describeBitableSource(source) };
   }
 
-  const [item, lookupRecords] = await Promise.all([
-    getBitableRecord(source, recordId),
-    listConfiguredLookupRecords()
-  ]);
+  const item = await getBitableRecord(source, recordId);
   const fields = item.fields || {};
   const sourceId = getBitableSourceId(source);
   const recordKey = `${sourceId}:${recordId}`;
@@ -777,7 +751,7 @@ export async function sendConfiguredBitableRecord({ sourceName = "", recordId = 
     }
   }
 
-  const enrichedFields = await enrichTriggerRecord(fields, lookupRecords);
+  const enrichedFields = getRecordReadiness(fields).ok ? await enrichTriggerRecord(fields) : fields;
   const result = await processBusinessRecord(enrichedFields, {
     readinessRecord: fields,
     routeRecord: fields
@@ -805,16 +779,24 @@ export async function sendConfiguredBitableRecord({ sourceName = "", recordId = 
   };
 }
 
-export async function sendConfiguredApprovalInstance({ instanceCode = "", force = false } = {}) {
+const approvalSends = new Map();
+
+export function sendConfiguredApprovalInstance({ instanceCode = "", force = false } = {}) {
+  const key = instanceCode.toLowerCase();
+  let pending = approvalSends.get(key);
+  if (!pending) {
+    pending = runApprovalSend({ instanceCode, force }).finally(() => approvalSends.delete(key));
+    approvalSends.set(key, pending);
+  }
+  return pending;
+}
+
+async function runApprovalSend({ instanceCode, force }) {
   if (!instanceCode) {
     return { status: "blocked", reason: "Missing instanceCode" };
   }
 
-  const [approvalRecord, lookupRecords, triggerRecords] = await Promise.all([
-    fetchApprovalInstanceRecord(instanceCode),
-    listConfiguredLookupRecords(),
-    listConfiguredTriggerRecords()
-  ]);
+  const approvalRecord = await fetchApprovalInstanceRecord(instanceCode);
   if (!isConfiguredBomApproval(approvalRecord)) {
     return {
       status: "skipped_non_bom_approval",
@@ -873,8 +855,8 @@ export async function sendConfiguredApprovalInstance({ instanceCode = "", force 
     }
   }
 
-  const approvalBaseFields = await mergeApprovalWithMatchingTriggerFields(approvalRecord, triggerRecords);
-  const enrichedFields = await enrichTriggerRecord(approvalBaseFields, lookupRecords);
+  const approvalBaseFields = await mergeApprovalWithMatchingTriggerFields(approvalRecord);
+  const enrichedFields = await enrichTriggerRecord(approvalBaseFields);
   const result = await processBusinessRecord(enrichedFields, {
     readinessRecord: approvalRecord.fields,
     routeRecord: enrichedFields
@@ -936,51 +918,28 @@ export async function processApprovalInstanceEvent(eventBody) {
   return sendConfiguredApprovalInstance({ instanceCode });
 }
 
-async function listConfiguredLookupRecords() {
-  const lookupRecords = [];
-  for (const source of config.bitable.sources.filter(isLookupSource)) {
-    const items = await listBitableRecords(source);
-    lookupRecords.push(...items.map((item) => ({
-      source,
-      recordId: item.record_id || item.id || "",
-      fields: item.fields || {}
-    })));
-  }
-  return lookupRecords;
-}
-
-async function listConfiguredTriggerRecords() {
-  const triggerRecords = [];
-  for (const source of config.bitable.sources.filter(isTriggerSource)) {
-    const items = await listBitableRecords(source);
-    triggerRecords.push(...items.map((item) => ({
-      source,
-      recordId: item.record_id || item.id || "",
-      fields: item.fields || {}
-    })));
-  }
-  return triggerRecords;
-}
-
 async function listBitableRecords(source) {
   const items = [];
+  for await (const item of iterateBitableRecords(source)) items.push(item);
+  return items;
+}
+
+async function* iterateBitableRecords(source, hydrate = true) {
   let pageToken = "";
+  const params = new URLSearchParams({ page_size: "25" });
 
   do {
-    const params = new URLSearchParams({ page_size: "100" });
     if (pageToken) params.set("page_token", pageToken);
 
     const data = await feishuApi(
       `/bitable/v1/apps/${encodeURIComponent(source.appToken)}/tables/${encodeURIComponent(source.tableId)}/records?${params}`
     );
     const pageItems = data.data?.items || [];
-    items.push(...await Promise.all(pageItems.map((item) => hydrateBitableRecord(source, item))));
+    for (const item of pageItems) yield hydrate ? await hydrateBitableRecord(source, item) : item;
 
     pageToken = data.data?.page_token || "";
     if (!data.data?.has_more) break;
   } while (pageToken);
-
-  return items;
 }
 
 async function hydrateBitableRecord(source, item) {
@@ -999,16 +958,23 @@ async function getBitableRecord(source, recordId) {
   return data.data?.record || {};
 }
 
-async function syncBitableSource(source, items, lookupRecords) {
+async function syncBitableSource(source, items) {
   const sourceId = getBitableSourceId(source);
   const results = [];
-  for (const item of items) {
+  let total = 0;
+  let processed = 0;
+  const retain = (item) => {
+    if (item.result) processed += 1;
+    if (results.length < 100) results.push(item);
+  };
+  for await (const item of items) {
+    total += 1;
     const fields = item.fields || {};
     const recordId = item.record_id || item.id || "";
     const recordKey = `${sourceId}:${recordId}`;
 
     if (!Object.keys(fields).length) {
-      results.push({ recordId, status: "skipped_empty" });
+      retain({ recordId, status: "skipped_empty" });
       continue;
     }
 
@@ -1017,7 +983,7 @@ async function syncBitableSource(source, items, lookupRecords) {
     const fingerprint = createRecordFingerprint(sourceId, recordId, fields);
     const businessKey = getBusinessSendStateKey(fields);
     if (processedRecordFingerprints.has(fingerprint)) {
-      results.push({ recordId, status: "skipped_duplicate" });
+      retain({ recordId, status: "skipped_duplicate" });
       continue;
     }
 
@@ -1026,7 +992,7 @@ async function syncBitableSource(source, items, lookupRecords) {
       if (!recentReady) {
         processedRecordFingerprints.add(fingerprint);
         recordStatusByKey.set(recordKey, readiness.statusText);
-        results.push({ recordId, status: "skipped_baseline" });
+        retain({ recordId, status: "skipped_baseline" });
         continue;
       }
     }
@@ -1034,7 +1000,7 @@ async function syncBitableSource(source, items, lookupRecords) {
     if (readiness.ok && isReadyStatus(previousStatus)) {
       processedRecordFingerprints.add(fingerprint);
       recordStatusByKey.set(recordKey, readiness.statusText);
-      results.push({ recordId, status: "skipped_already_ready", approvalStatus: readiness.statusText });
+      retain({ recordId, status: "skipped_already_ready", approvalStatus: readiness.statusText });
       continue;
     }
 
@@ -1043,7 +1009,7 @@ async function syncBitableSource(source, items, lookupRecords) {
       if (businessState?.status === "sent") {
         processedRecordFingerprints.add(fingerprint);
         recordStatusByKey.set(recordKey, readiness.statusText);
-        results.push({
+        retain({
           recordId,
           status: "skipped_business_sent",
           approvalStatus: readiness.statusText,
@@ -1055,7 +1021,7 @@ async function syncBitableSource(source, items, lookupRecords) {
       if (persistentState?.status === "sent") {
         processedRecordFingerprints.add(fingerprint);
         recordStatusByKey.set(recordKey, readiness.statusText);
-        results.push({
+        retain({
           recordId,
           status: "skipped_persisted_sent",
           approvalStatus: readiness.statusText,
@@ -1064,7 +1030,7 @@ async function syncBitableSource(source, items, lookupRecords) {
         continue;
       }
 
-      const enrichedFields = await enrichTriggerRecord(fields, lookupRecords);
+      const enrichedFields = readiness.ok ? await enrichTriggerRecord(fields) : fields;
       const result = await processBusinessRecord(enrichedFields, {
         readinessRecord: fields,
         routeRecord: fields
@@ -1086,17 +1052,18 @@ async function syncBitableSource(source, items, lookupRecords) {
           sourceKey: recordKey
         });
       }
-      results.push({ recordId, result });
+      retain({ recordId, result });
     } catch (error) {
-      results.push({ recordId, status: "failed", error: error.message });
+      retain({ recordId, status: "failed", error: error.message });
     }
   }
 
   bootstrappedBitableSources.add(sourceId);
   return {
     source: describeBitableSource(source),
-    total: items.length,
-    processed: results.filter((item) => item.result).length,
+    total,
+    processed,
+    resultSampleTruncated: total > results.length,
     results
   };
 }
@@ -1124,18 +1091,18 @@ function isLookupSource(source) {
   return config.bitable.lookupSourceNames.includes(source.name) || !isTriggerSource(source);
 }
 
-async function enrichTriggerRecord(triggerFields, lookupRecords) {
+async function enrichTriggerRecord(triggerFields) {
   const enrichedTriggerFields = await enrichFieldsFromApprovalForm(triggerFields);
-  const relatedRecords = findRelatedLookupRecords(enrichedTriggerFields, lookupRecords);
-  if (!relatedRecords.length) return enrichedTriggerFields;
-
   const merged = {};
   const lookupSourceIds = [];
-  for (const related of relatedRecords) {
+  let matched = false;
+  for await (const related of findRelatedLookupRecordsForTrigger(enrichedTriggerFields)) {
+    matched = true;
     const relatedFields = await enrichFieldsFromApprovalForm(related.fields);
     if (relatedFields?.SourceID) lookupSourceIds.push(relatedFields.SourceID);
     Object.assign(merged, omitBomOwnedFields(relatedFields));
   }
+  if (!matched) return enrichedTriggerFields;
 
   return {
     ...merged,
@@ -1144,8 +1111,8 @@ async function enrichTriggerRecord(triggerFields, lookupRecords) {
   };
 }
 
-async function mergeApprovalWithMatchingTriggerFields(approvalRecord, triggerRecords) {
-  const matched = findMatchingTriggerRecordForApproval(approvalRecord, triggerRecords);
+async function mergeApprovalWithMatchingTriggerFields(approvalRecord) {
+  const matched = await findMatchingTriggerRecordsForApproval(approvalRecord);
   if (!matched) return approvalRecord.fields;
 
   const triggerFields = await enrichFieldsFromApprovalForm(matched.fields || {});
@@ -1161,6 +1128,30 @@ async function mergeApprovalWithMatchingTriggerFields(approvalRecord, triggerRec
     __matchedTriggerSourceID: getBitableSourceId(matched.source),
     __matchedTriggerRecordID: matched.recordId
   };
+}
+
+async function findMatchingTriggerRecordsForApproval(approvalRecord) {
+  const instanceCode = String(approvalRecord.instanceCode || approvalRecord.fields?.SourceID || "").trim().toLowerCase();
+  let serialMatch = null;
+  for (const source of config.bitable.sources.filter(isTriggerSource)) {
+    for await (const item of iterateBitableRecords(source)) {
+      const record = { source, recordId: item.record_id || item.id || "", fields: item.fields || {} };
+      if (instanceCode && extractApprovalInstanceCodeFromSourceId(record.fields.SourceID).toLowerCase() === instanceCode) return record;
+      serialMatch ||= findMatchingTriggerRecordForApproval(approvalRecord, [record]);
+    }
+  }
+  return serialMatch;
+}
+
+async function* findRelatedLookupRecordsForTrigger(triggerFields) {
+  const matchesTrigger = createLookupMatcher(triggerFields);
+  if (!matchesTrigger) return;
+  for (const source of config.bitable.sources.filter(isLookupSource)) {
+    for await (const item of iterateBitableRecords(source)) {
+      const candidate = { source, recordId: item.record_id || item.id || "", fields: item.fields || {} };
+      if (matchesTrigger(candidate)) yield candidate;
+    }
+  }
 }
 
 function findMatchingTriggerRecordForApproval(approvalRecord, triggerRecords) {
@@ -1192,12 +1183,14 @@ async function enrichFieldsFromApprovalForm(fields) {
   const instanceCode = extractApprovalInstanceCodeFromSourceId(fields?.SourceID || "");
   if (!instanceCode) return fields;
 
-  if (!approvalFormFieldCache.has(instanceCode)) {
-    approvalFormFieldCache.set(instanceCode, fetchApprovalFormFields(instanceCode));
+  let request = approvalFormFieldRequests.get(instanceCode);
+  if (!request) {
+    request = fetchApprovalFormFields(instanceCode).finally(() => approvalFormFieldRequests.delete(instanceCode));
+    approvalFormFieldRequests.set(instanceCode, request);
   }
 
   try {
-    const formFields = await approvalFormFieldCache.get(instanceCode);
+    const formFields = await request;
     return mergeFieldsWithoutBlankOverwrite(fields, formFields);
   } catch {
     return fields;
@@ -1453,12 +1446,12 @@ function omitBomOwnedFields(fields) {
   return Object.fromEntries(Object.entries(fields || {}).filter(([fieldName]) => !aliases.has(fieldName)));
 }
 
-function findRelatedLookupRecords(triggerFields, lookupRecords) {
+function createLookupMatcher(triggerFields) {
   const triggerCandidates = getRelationCandidates(triggerFields);
-  if (!triggerCandidates.length) return [];
+  if (!triggerCandidates.length) return null;
   const triggerTokens = getEmbeddedRelationTokens(triggerFields);
 
-  return lookupRecords.filter((lookupRecord) => {
+  return (lookupRecord) => {
     const lookupTokens = getEmbeddedRelationTokens(lookupRecord.fields);
     if (triggerTokens.some((token) => lookupTokens.includes(token))) return true;
 
@@ -1466,7 +1459,7 @@ function findRelatedLookupRecords(triggerFields, lookupRecords) {
     return triggerCandidates.some((triggerValue) => {
       return lookupCandidates.some((lookupValue) => relationMatches(triggerValue, lookupValue));
     });
-  });
+  };
 }
 
 function getRelationCandidates(fields) {
@@ -2106,18 +2099,50 @@ function isAttachmentLikeField(fieldName) {
   return String(fieldName || "").includes("附件");
 }
 
-async function downloadMailAttachments(attachmentRefs) {
+let attachmentSendTail = Promise.resolve();
+let pendingAttachmentSends = 0;
+
+async function sendMailWithAttachments(refs, mail) {
+  if (!refs.length) return { result: await sendFeishuMail(mail), attachments: [] };
+  if (pendingAttachmentSends >= 4) throw new Error("Mail sender busy; retry later");
+  pendingAttachmentSends += 1;
+  const previous = attachmentSendTail;
+  let release;
+  attachmentSendTail = new Promise((resolve) => { release = resolve; });
+  let directory;
+  try {
+    await previous;
+    directory = await mkdtemp(join(tmpdir(), "ecn-bom-mail-"));
+    const files = await downloadMailAttachments(refs, directory);
+    const result = await sendFeishuMail({ ...mail, attachments: files });
+    return { result, attachments: files.map(({ filename, bytes }) => ({ filename, bytes })) };
+  } finally {
+    try {
+      if (directory) await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+    } catch (error) {
+      console.warn("Mail temp cleanup failed:", error.code);
+    } finally {
+      pendingAttachmentSends -= 1;
+      release();
+    }
+  }
+}
+
+async function downloadMailAttachments(attachmentRefs, directory) {
   const attachments = [];
   const downloadedRefs = new Set();
   const downloadedAttachmentHashes = new Set();
-  const pushAttachment = (attachment) => {
-    const hash = crypto
-      .createHash("sha256")
-      .update(attachment.content)
-      .digest("hex");
-    const key = `${attachment.filename}:${hash}`;
-    if (downloadedAttachmentHashes.has(key)) return;
+  let remaining = 256 * 1024 * 1024;
+  let fileIndex = 0;
+  const destination = () => ({ file: join(directory, String(fileIndex++)), maxBytes: remaining });
+  const pushAttachment = async (attachment) => {
+    const key = attachment.filename + ":" + attachment.hash;
+    if (downloadedAttachmentHashes.has(key)) {
+      await rm(attachment.file);
+      return;
+    }
     downloadedAttachmentHashes.add(key);
+    remaining -= attachment.bytes;
     attachments.push(attachment);
   };
 
@@ -2125,7 +2150,7 @@ async function downloadMailAttachments(attachmentRefs) {
     if (ref.type === "direct_download") {
       if (downloadedRefs.has(ref.url)) continue;
       downloadedRefs.add(ref.url);
-      pushAttachment(await downloadDirectUrlAttachment(ref.url, ref.name));
+      await pushAttachment(await downloadDirectUrlAttachment(ref.url, ref.name, destination()));
       continue;
     }
     if (ref.type === "approval_preview") {
@@ -2133,7 +2158,7 @@ async function downloadMailAttachments(attachmentRefs) {
       for (const approvalRef of approvalRefs) {
         if (downloadedRefs.has(approvalRef.url)) continue;
         downloadedRefs.add(approvalRef.url);
-        pushAttachment(await downloadDirectUrlAttachment(approvalRef.url, approvalRef.name));
+        await pushAttachment(await downloadDirectUrlAttachment(approvalRef.url, approvalRef.name, destination()));
       }
       continue;
     }
@@ -2149,14 +2174,14 @@ async function downloadMailAttachments(attachmentRefs) {
         type: ref.driveType,
         fileExtension: ref.fileExtension,
         filename: ref.name
-      });
-      pushAttachment(attachment);
+      }, destination());
+      await pushAttachment(attachment);
       continue;
     }
     const key = `media:${ref.fileToken}`;
     if (downloadedRefs.has(key)) continue;
     downloadedRefs.add(key);
-    pushAttachment(await downloadFeishuMediaWithUserFallback(ref.fileToken, ref.name));
+    await pushAttachment(await downloadFeishuMediaWithUserFallback(ref.fileToken, ref.name, destination()));
   }
   return attachments;
 }

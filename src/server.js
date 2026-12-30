@@ -208,8 +208,19 @@ function initializeApprovalSyncScheduler() {
 function readRecentEvents() {
   const logPath = path.join(config.rootDir, "logs", "events.jsonl");
   if (!fs.existsSync(logPath)) return [];
-  return fs.readFileSync(logPath, "utf8")
-    .split(/\r?\n/)
+  const fd = fs.openSync(logPath, "r");
+  let lines;
+  try {
+    const size = fs.fstatSync(fd).size;
+    const tail = Buffer.alloc(Math.min(size, 256 * 1024));
+    const offset = size - tail.length;
+    const count = fs.readSync(fd, tail, 0, tail.length, offset);
+    lines = tail.subarray(0, count).toString("utf8").split(/\r?\n/);
+    if (offset) lines.shift();
+  } finally {
+    fs.closeSync(fd);
+  }
+  return lines
     .filter(Boolean)
     .slice(-50)
     .map((line) => {

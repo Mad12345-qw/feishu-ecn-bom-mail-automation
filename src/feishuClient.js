@@ -2,6 +2,11 @@ import { config } from "./config.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import http from "node:http";
+import https from "node:https";
+import { once } from "node:events";
 
 const FEISHU_BASE_URL = "https://open.feishu.cn/open-apis";
 const FEISHU_AUTH_URL = "https://accounts.feishu.cn/open-apis/authen/v1/authorize";
@@ -37,15 +42,17 @@ async function requestJson(url, options = {}) {
   return data;
 }
 
-async function requestBinary(url, options = {}) {
-  const response = await fetch(url, options);
+async function requestBinary(url, options = {}, destination) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(120_000), ...options });
   const contentType = response.headers.get("content-type") || "application/octet-stream";
-  const content = Buffer.from(await response.arrayBuffer());
 
   if (!response.ok) {
     let message = response.statusText;
     try {
-      const text = content.toString("utf8");
+      const reader = response.body?.getReader();
+      const first = await reader?.read();
+      await reader?.cancel();
+      const text = Buffer.from(first?.value || []).subarray(0, 8192).toString("utf8");
       const data = text ? JSON.parse(text) : {};
       message = data.msg || data.message || message;
     } catch {
@@ -54,7 +61,17 @@ async function requestBinary(url, options = {}) {
     throw new Error(message);
   }
 
-  return { contentType, content };
+  const hash = crypto.createHash("sha256");
+  let bytes = 0;
+  await pipeline(Readable.fromWeb(response.body), new Transform({
+    transform(chunk, encoding, callback) {
+      bytes += chunk.length;
+      if (bytes > destination.maxBytes) return callback(new Error("Mail attachment storage budget exceeded; no mail sent"));
+      hash.update(chunk);
+      callback(null, chunk);
+    }
+  }), fs.createWriteStream(destination.file, { mode: 0o600 }));
+  return { contentType, file: destination.file, bytes, hash: hash.digest("hex") };
 }
 
 export async function getTenantAccessToken() {
@@ -87,50 +104,47 @@ export async function feishuApi(path, options = {}) {
   });
 }
 
-export async function downloadFeishuMedia(fileToken, fallbackName = "attachment") {
+async function downloadFeishuMedia(fileToken, fallbackName, destination) {
   const token = await getTenantAccessToken();
   const media = await requestBinary(`${FEISHU_BASE_URL}/drive/v1/medias/${encodeURIComponent(fileToken)}/download`, {
     headers: {
       authorization: `Bearer ${token}`
     }
-  });
+  }, destination);
 
   return {
     filename: fallbackName,
-    contentType: media.contentType,
-    content: media.content
+    ...media
   };
 }
 
-export async function downloadFeishuMediaWithUserFallback(fileToken, fallbackName = "attachment") {
+export async function downloadFeishuMediaWithUserFallback(fileToken, fallbackName, destination) {
   try {
-    return await downloadFeishuMedia(fileToken, fallbackName);
+    return await downloadFeishuMedia(fileToken, fallbackName, destination);
   } catch (tenantError) {
     const token = await getUserAccessToken();
     const media = await requestBinary(`${FEISHU_BASE_URL}/drive/v1/medias/${encodeURIComponent(fileToken)}/download`, {
       headers: {
         authorization: `Bearer ${token}`
       }
-    });
+    }, destination);
     return {
       filename: fallbackName,
-      contentType: media.contentType,
-      content: media.content,
+      ...media,
       tenantError: tenantError.message
     };
   }
 }
 
-export async function downloadDirectUrlAttachment(url, fallbackName = "attachment") {
-  const media = await requestBinary(url);
+export async function downloadDirectUrlAttachment(url, fallbackName, destination) {
+  const media = await requestBinary(url, {}, destination);
   return {
     filename: fallbackName,
-    contentType: media.contentType,
-    content: media.content
+    ...media
   };
 }
 
-export async function exportFeishuDriveFile({ token, type, fileExtension, filename }) {
+export async function exportFeishuDriveFile({ token, type, fileExtension, filename }, destination) {
   const task = await userFeishuApi("/drive/v1/export_tasks", {
     method: "POST",
     body: JSON.stringify({
@@ -166,11 +180,10 @@ export async function exportFeishuDriveFile({ token, type, fileExtension, filena
     headers: {
       authorization: `Bearer ${userToken}`
     }
-  });
+  }, destination);
   return {
     filename,
-    contentType: media.contentType,
-    content: media.content
+    ...media
   };
 }
 
@@ -337,7 +350,7 @@ export async function sendFeishuMail({ to, cc = [], subject, html, attachments =
     throw new Error("Missing FEISHU_SENDER_MAILBOX_ID");
   }
 
-  const raw = buildRawMail({
+  const { body, length } = buildMailRequest({
     from: config.feishu.senderMailboxId,
     fromName: config.feishu.senderDisplayName,
     to,
@@ -347,10 +360,45 @@ export async function sendFeishuMail({ to, cc = [], subject, html, attachments =
     attachments
   });
 
-  return userFeishuApi(`/mail/v1/user_mailboxes/${encodeURIComponent(config.feishu.senderMailboxId)}/messages/send`, {
-    method: "POST",
-    body: JSON.stringify({ raw })
+  return postMailRequest(FEISHU_BASE_URL + "/mail/v1/user_mailboxes/" + encodeURIComponent(config.feishu.senderMailboxId) + "/messages/send", {
+    body, length, token: await getUserAccessToken()
   });
+}
+
+export async function postMailRequest(url, { body, length, token }) {
+  const client = new URL(url).protocol === "https:" ? https : http;
+  const request = client.request(url, {
+    method: "POST",
+    signal: AbortSignal.timeout(120_000),
+    headers: {
+      authorization: "Bearer " + token,
+      "content-type": "application/json; charset=utf-8",
+      "content-length": String(length)
+    }
+  });
+  const responsePromise = once(request, "response").then(async ([response]) => {
+    let text = "";
+    response.setEncoding("utf8");
+    for await (const chunk of response) {
+      text += chunk;
+      if (text.length > 1024 * 1024) throw new Error("Feishu mail response exceeded 1 MiB");
+    }
+    let result;
+    try { result = JSON.parse(text); } catch {
+      throw new Error("Feishu mail API returned non-JSON response (HTTP " + response.statusCode + ")");
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300 || result.code !== 0) {
+      throw new Error("Feishu mail API failed: " + (result.msg || response.statusCode));
+    }
+    return result;
+  });
+  try {
+    const [result] = await Promise.all([responsePromise, pipeline(body, request)]);
+    return result;
+  } catch (error) {
+    request.destroy();
+    throw error;
+  }
 }
 
 export async function sendFeishuChatText({ chatId, text }) {
@@ -489,65 +537,81 @@ function readUserTokenFromEnv() {
   return null;
 }
 
-function buildRawMail({ from, fromName, to, cc, subject, html, attachments }) {
-  if (attachments.length) {
-    return buildMultipartRawMail({ from, fromName, to, cc, subject, html, attachments });
-  }
-
+export function buildMailRequest({ from, fromName, to, cc, subject, html, attachments }) {
+  const boundary = attachments.length ? "mixed_" + crypto.randomBytes(12).toString("hex") : "";
+  const htmlHeaders = ["Content-Type: text/html; charset=UTF-8", "Content-Transfer-Encoding: base64"];
   const headers = [
     `From: ${formatAddress(from, fromName)}`,
     `To: ${to.join(", ")}`,
     ...(cc.length ? [`Cc: ${cc.join(", ")}`] : []),
     `Subject: ${encodeMimeHeader(subject)}`,
     "MIME-Version: 1.0",
-    "Content-Type: text/html; charset=UTF-8",
-    "Content-Transfer-Encoding: base64"
+    ...(boundary ? ['Content-Type: multipart/mixed; boundary="' + boundary + '"'] : htmlHeaders)
   ];
-
-  const body = wrapBase64(Buffer.from(html, "utf8").toString("base64"));
-  return base64UrlEncode(`${headers.join("\r\n")}\r\n\r\n${body}`);
-}
-
-function buildMultipartRawMail({ from, fromName, to, cc, subject, html, attachments }) {
-  const boundary = `mixed_${crypto.randomBytes(12).toString("hex")}`;
-  const headers = [
-    `From: ${formatAddress(from, fromName)}`,
-    `To: ${to.join(", ")}`,
-    ...(cc.length ? [`Cc: ${cc.join(", ")}`] : []),
-    `Subject: ${encodeMimeHeader(subject)}`,
-    "MIME-Version: 1.0",
-    `Content-Type: multipart/mixed; boundary="${boundary}"`
-  ];
-
-  const parts = [
-    [
-      `--${boundary}`,
-      "Content-Type: text/html; charset=UTF-8",
-      "Content-Transfer-Encoding: base64",
-      "",
-      wrapBase64(Buffer.from(html, "utf8").toString("base64"))
-    ].join("\r\n")
-  ];
-
-  for (const attachment of attachments) {
-    const filename = attachment.filename || "attachment";
-    const contentType = attachment.contentType || "application/octet-stream";
-    parts.push([
-      `--${boundary}`,
-      `Content-Type: ${contentType}; name="${encodeMimeHeader(filename)}"`,
-      `Content-Disposition: attachment; filename="${encodeMimeHeader(filename)}"`,
-      "Content-Transfer-Encoding: base64",
-      "",
-      wrapBase64(Buffer.from(attachment.content).toString("base64"))
-    ].join("\r\n"));
+  const crlf = "\r\n";
+  const first = Buffer.from(headers.join(crlf) + crlf.repeat(2) + (boundary ? "--" + boundary + crlf + htmlHeaders.join(crlf) + crlf.repeat(2) : ""));
+  const htmlBytes = Buffer.from(html);
+  const parts = attachments.map((attachment) => {
+    const name = encodeMimeHeader(attachment.filename || "attachment");
+    const type = attachment.contentType || "application/octet-stream";
+    const header = Buffer.from([
+      "", "--" + boundary, 'Content-Type: ' + type + '; name="' + name + '"',
+      'Content-Disposition: attachment; filename="' + name + '"',
+      "Content-Transfer-Encoding: base64", "", ""
+    ].join(crlf));
+    return { ...attachment, header };
+  });
+  const end = Buffer.from(boundary ? crlf + "--" + boundary + "--" : "");
+  const mimeLength = first.length + mimeBase64Length(htmlBytes.length) + end.length
+    + parts.reduce((size, part) => size + part.header.length + mimeBase64Length(part.bytes), 0);
+  async function* mime() {
+    yield first;
+    yield* mimeBase64([htmlBytes]);
+    for (const part of parts) {
+      yield part.header;
+      yield* mimeBase64(fs.createReadStream(part.file));
+    }
+    yield end;
   }
-
-  parts.push(`--${boundary}--`);
-  return base64UrlEncode(`${headers.join("\r\n")}\r\n\r\n${parts.join("\r\n")}`);
+  const prefix = '{"raw":"';
+  const suffix = '"}';
+  async function* json() {
+    yield prefix;
+    let carry = Buffer.alloc(0);
+    for await (const chunk of mime()) {
+      const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+      const end = data.length - data.length % 3;
+      if (end) yield data.subarray(0, end).toString("base64url");
+      carry = data.subarray(end);
+    }
+    if (carry.length) yield carry.toString("base64url");
+    yield suffix;
+  }
+  return { body: json(), length: prefix.length + Math.ceil(mimeLength * 4 / 3) + suffix.length };
 }
 
-function wrapBase64(value) {
-  return value.replace(/(.{76})/g, "$1\r\n");
+function mimeBase64Length(bytes) {
+  return Math.ceil(bytes / 3) * 4 + Math.floor(bytes / 57) * 2;
+}
+
+async function* mimeBase64(input) {
+  let carry = Buffer.alloc(0);
+  for await (const chunk of input) {
+    const data = carry.length ? Buffer.concat([carry, chunk]) : chunk;
+    const end = data.length - data.length % 57;
+    if (end) {
+      const encoded = Buffer.from(data.subarray(0, end).toString("base64"), "ascii");
+      const wrapped = Buffer.allocUnsafe(end / 57 * 78);
+      for (let read = 0, write = 0; read < encoded.length; read += 76, write += 78) {
+        encoded.copy(wrapped, write, read, read + 76);
+        wrapped[write + 76] = 13;
+        wrapped[write + 77] = 10;
+      }
+      yield wrapped;
+    }
+    carry = data.subarray(end);
+  }
+  if (carry.length) yield Buffer.from(carry.toString("base64"), "ascii");
 }
 
 function formatAddress(email, name) {
@@ -557,12 +621,4 @@ function formatAddress(email, name) {
 function encodeMimeHeader(value) {
   if (/^[\x20-\x7E]*$/.test(value)) return value;
   return `=?UTF-8?B?${Buffer.from(value, "utf8").toString("base64")}?=`;
-}
-
-function base64UrlEncode(value) {
-  return Buffer.from(value, "utf8")
-    .toString("base64")
-    .replaceAll("+", "-")
-    .replaceAll("/", "_")
-    .replaceAll("=", "");
 }
